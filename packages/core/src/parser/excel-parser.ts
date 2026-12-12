@@ -325,6 +325,15 @@ function toTextContent(text: string): string {
   return text.length === 0 ? "''" : `'${text}`;
 }
 
+function normalizeSheetReferences(formula: string): string {
+  // HyperFormula 的无引号表名只支持有限的拉丁字符。跳过字符串、已引用的表名和方括号内的内容。
+  return formula.replace(
+    /"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|(?<![\]\p{L}\p{M}\p{N}_.])([\p{L}\p{M}\p{N}_.]+)!/gu,
+    (token, sheetName: string | undefined) =>
+      sheetName && !/^[A-Za-z\u00C0-\u02AF0-9_]+$/.test(sheetName) ? `'${sheetName}'!` : token,
+  );
+}
+
 /**
  * 将 exceljs 单元格值归一化为 HyperFormula 可接受的原始内容
  * (公式/字符串/数字/布尔/日期/错误, 对象类型需提取纯文本)
@@ -332,7 +341,7 @@ function toTextContent(text: string): string {
 function toRawCellContent(cell: ExcelJS.Cell): RawCellContent {
   if (cell.type === ExcelJS.ValueType.Formula) {
     const formula = getFormula(cell);
-    return formula ? `=${formula}` : null;
+    return formula ? `=${normalizeSheetReferences(formula)}` : null;
   }
 
   const value = cell.value;

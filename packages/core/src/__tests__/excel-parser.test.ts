@@ -55,6 +55,28 @@ describe('formatNumberValue', () => {
   });
 });
 
+describe('cross-sheet formulas', () => {
+  it('recalculates unquoted Chinese sheet references and preserves quoted text', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const report = workbook.addWorksheet('总部成本分摊报表');
+    const source = workbook.addWorksheet('尖峰平谷修正');
+    source.getCell('C4').value = 31923.83009;
+    source.getCell('D4').value = 1;
+    source.getCell('E4').value = 9;
+    source.getCell('H4').value = { formula: 'D4/SUM(D4:G4)*C4' };
+    report.getCell('K11').value = { formula: '尖峰平谷修正!H4', result: { error: '#VALUE!' } };
+    report.getCell('K12').value = { formula: "'尖峰平谷修正'!H4" };
+    report.getCell('K13').value = { formula: '"尖峰平谷修正!H4"' };
+    source.getCell('A1').value = { formula: '总部成本分摊报表!K11' };
+
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows[10][10].value).toBeCloseTo(3192.383009);
+    expect(sheets[0].rows[11][10].value).toBeCloseTo(3192.383009);
+    expect(sheets[0].rows[12][10].value).toBe('尖峰平谷修正!H4');
+    expect(sheets[1].rows[0][0].value).toBeCloseTo(3192.383009);
+  });
+});
+
 describe('OOXML theme colors', () => {
   it('maps theme index 1 to the workbook dark text colour, not a light neutral', async () => {
     const workbook = new ExcelJS.Workbook();
