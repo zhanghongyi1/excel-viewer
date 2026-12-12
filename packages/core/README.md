@@ -310,7 +310,7 @@ const viewer = new ExcelViewer({
 
 支持算术、比较、百分比、同表/跨表/区域引用，以及 `SUM`、`AVERAGE`、`MIN`、`MAX`、`COUNT`、`COUNTA`、`IF`、`AND`、`OR`、`NOT`、`ROUND`、`ABS`、`DATE`、`YEAR`、`MONTH`、`DAY` 等常用函数。
 
-计算顺序：**HyperFormula 结果 → Excel 文件缓存结果 → 公式文本或 `#NAME?` / `#DIV/0!` 等错误值**。日期结果会按单元格数字格式显示。
+优先使用 HyperFormula 的重算结果。遇到解析失败或未知函数时，若单元格有 Excel 缓存结果，则显示缓存。`#DIV/0!`、`#REF!` 等其他计算错误会直接显示。计算器不可用时显示缓存或公式文本。日期和 `[h]:mm` 等累计时长按单元格数字格式显示。
 
 ## 低层 API
 

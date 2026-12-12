@@ -77,6 +77,69 @@ describe('cross-sheet formulas', () => {
   });
 });
 
+describe('formula caches', () => {
+  it('uses saved values for unsupported formulas and their cached dependents', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Report');
+    sheet.getCell('A1').value = { formula: 'UNSUPPORTED_PREVIEW_FUNCTION(1)', result: 42 };
+    sheet.getCell('B1').value = { formula: 'A1+1', result: 43 };
+    sheet.getCell('C1').value = { formula: '_xlfn.UNSUPPORTED(0)', result: 0 };
+    sheet.getCell('D1').value = { formula: '_xlfn.UNSUPPORTED(FALSE)', result: false };
+    sheet.getCell('E1').value = { formula: '_xlfn.UNSUPPORTED("x")', result: 'saved text' };
+    sheet.getCell('F1').value = { formula: 'SUM(', result: 1.25 };
+    sheet.getCell('F1').numFmt = '0.00%';
+    sheet.getCell('G1').value = { formula: 'UNSUPPORTED_PREVIEW_FUNCTION(1)' };
+
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    const cells = sheets[0].rows[0].slice(0, 7);
+    expect(cells.map(cell => cell.value)).toEqual([42, 43, 0, false, 'saved text', 1.25, '#NAME?']);
+    expect(cells.map(cell => cell.text)).toEqual(['42', '43', '0', 'false', 'saved text', '125.00%', '#NAME?']);
+  });
+
+  it('prefers recalculated results and preserves calculation errors over stale caches', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Report');
+    sheet.getCell('A1').value = 3;
+    sheet.getCell('B1').value = { formula: 'A1*2', result: 20 };
+    sheet.getCell('C1').value = { formula: 'A1/0', result: 20 };
+    sheet.getCell('D1').value = { formula: '#REF!+1', result: 20 };
+
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows[0].slice(1, 4).map(cell => cell.value)).toEqual([6, '#DIV/0!', '#REF!']);
+  });
+});
+
+describe('elapsed time formats', () => {
+  it.each([false, true])('keeps elapsed day counts and formats them with date1904=%s', async date1904 => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.properties.date1904 = date1904;
+    const sheet = workbook.addWorksheet('Report');
+    sheet.getCell('A1').value = 1;
+    sheet.getCell('A1').numFmt = '[h]:mm;@';
+    sheet.getCell('B1').value = { formula: 'A1*1.5', result: 1 };
+    sheet.getCell('B1').numFmt = '[h]:mm:ss';
+    sheet.getCell('C1').value = { formula: '_xlfn.UNSUPPORTED(1)', result: 1.25 };
+    sheet.getCell('C1').numFmt = '[mm]:ss';
+    sheet.getCell('D1').value = 3735.8 / 86400;
+    sheet.getCell('D1').numFmt = '[ss].00';
+    sheet.getCell('E1').value = { formula: '0' };
+    sheet.getCell('E1').numFmt = '[hh]:mm:ss';
+    sheet.getCell('F1').value = 1.5 / 24;
+    sheet.getCell('F1').numFmt = '[h]" 小时 "mm" 分"';
+    sheet.getCell('G1').value = { formula: '59.999/86400' };
+    sheet.getCell('G1').numFmt = '[mm]:ss.00';
+    sheet.getCell('H1').value = { formula: '-1.5' };
+    sheet.getCell('H1').numFmt = '[h]:mm;[Red]([h]:mm)';
+
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    const cells = sheets[0].rows[0].slice(0, 6);
+    expect(cells.map(cell => cell.text)).toEqual(['24:00', '36:00:00', '1800:00', '3735.80', '00:00:00', '1 小时 30 分']);
+    expect(cells.map(cell => cell.value)).toEqual([1, 1.5, 1.25, 3735.8 / 86400, 0, 1.5 / 24]);
+    expect(cells[0].type).toBe('number');
+    expect(sheets[0].rows[0].slice(6, 8).map(cell => cell.text)).toEqual(['01:00.00', '(36:00)']);
+  });
+});
+
 describe('OOXML theme colors', () => {
   it('maps theme index 1 to the workbook dark text colour, not a light neutral', async () => {
     const workbook = new ExcelJS.Workbook();

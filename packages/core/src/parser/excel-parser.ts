@@ -10,10 +10,11 @@
 
 import ExcelJS from 'exceljs';
 import { colLetterToNumber } from '../utils/ooxml';
-import { HyperFormula, DetailedCellError } from 'hyperformula';
-import type { RawCellContent } from 'hyperformula';
+import { HyperFormula, DetailedCellError, ErrorType } from 'hyperformula';
+import type { CellValue, RawCellContent } from 'hyperformula';
 import { parseThemeFromZip } from '../chart/theme-parser';
 import type { ChartTheme } from '../chart/theme-parser';
+import { formatElapsedTime, isElapsedTimeFormat } from './elapsed-time';
 import type {
   ParsedWorkbook,
   ParsedSheet,
@@ -254,33 +255,8 @@ function parseCellStyle(cell: ExcelJS.Cell, themeColors: string[]): CellStyle {
   return style;
 }
 
-/**
- * 获取单元格类型
- */
-/**
- * 归一化单元格 value：对公式单元格提取原始结果值，避免下游拿到公式对象
- */
-function normalizeCellValue(cell: ExcelJS.Cell): any {
-  if (cell.type !== ExcelJS.ValueType.Formula) {
-    return cell.value;
-  }
-  const v = cell.value;
-  if (typeof v !== 'object' || v === null) {
-    return v;
-  }
-  const formulaVal = v as { result?: any; error?: string };
-  if (formulaVal.error) return formulaVal.error;
-  if (formulaVal.result !== undefined) {
-    if (typeof formulaVal.result === 'object' && formulaVal.result !== null) {
-      return formulaVal.result.error || null;
-    }
-    return formulaVal.result;
-  }
-  return v;
-}
-
 type FormulaCalculator = {
-  getValue: (sheetName: string, row: number, column: number) => any;
+  getValue: (sheetName: string, row: number, column: number) => CellValue | undefined;
   dispose: () => void;
 };
 
@@ -298,21 +274,29 @@ function getFormula(cell: ExcelJS.Cell): string | undefined {
 
 /** Excel 序列号与 Unix 纪元(1970-01-01)之间的天数差 (基于 1899-12-30, 兼容 Excel 1900 闰年 bug) */
 const EXCEL_EPOCH_OFFSET_DAYS = 25569;
+const MILLISECONDS_PER_DAY = 86_400_000;
+
+function restoreElapsedTime(value: ExcelJS.CellValue, cell: ExcelJS.Cell): ExcelJS.CellValue {
+  if (!(value instanceof Date) || !isElapsedTimeFormat(cell.numFmt)) return value;
+  // ExcelJS can deserialize an elapsed number as a Date. Recover the original day count.
+  const epoch = EXCEL_EPOCH_OFFSET_DAYS - (cell.workbook.properties.date1904 ? 1462 : 0);
+  return (value.getTime() + epoch * MILLISECONDS_PER_DAY) / MILLISECONDS_PER_DAY;
+}
 
 /**
  * 检测 Excel 数字格式是否为日期/时间格式
- * 通过识别 y/m/d/h/s 及 [h]/[m]/[s] 等时间令牌判断，
+ * 通过识别 y/m/d/h/s 等日期与时刻令牌判断，
  * 忽略引号包裹的文本，避免 "#,##0.00"、"0 \"kg\"" 等误判
  */
 function isDateFormat(numFmt: string | undefined): boolean {
-  if (!numFmt) return false;
+  if (!numFmt || isElapsedTimeFormat(numFmt)) return false;
   const stripped = numFmt.replace(/"[^"]*"/g, '');
-  return /(^|[^a-z])(y{1,4}|m{1,2}|d{1,2}|h{1,2}|s{1,2}|\[h\]|\[m\]|\[s\])([^a-z]|$)/i.test(stripped);
+  return /(^|[^a-z])(y{1,4}|m{1,2}|d{1,2}|h{1,2}|s{1,2})([^a-z]|$)/i.test(stripped);
 }
 
 /** Excel 日期序列号转 JS Date */
 function excelSerialToDate(serial: number): Date {
-  return new Date(Math.round((serial - EXCEL_EPOCH_OFFSET_DAYS) * 86400000));
+  return new Date(Math.round((serial - EXCEL_EPOCH_OFFSET_DAYS) * MILLISECONDS_PER_DAY));
 }
 
 /**
@@ -344,7 +328,7 @@ function toRawCellContent(cell: ExcelJS.Cell): RawCellContent {
     return formula ? `=${normalizeSheetReferences(formula)}` : null;
   }
 
-  const value = cell.value;
+  const value = restoreElapsedTime(cell.value, cell);
   if (value === null || value === undefined) return null;
 
   if (cell.type === ExcelJS.ValueType.RichText) {
@@ -427,24 +411,11 @@ function createFormulaCalculator(workbook: ExcelJS.Workbook): FormulaCalculator 
         const sheetId = sheetIdMap.get(sheetName);
         if (sheetId === undefined) return undefined;
 
-        let value: any;
         try {
-          value = hf.getCellValue({ sheet: sheetId, row: row - 1, col: column - 1 });
+          return hf.getCellValue({ sheet: sheetId, row: row - 1, col: column - 1 });
         } catch {
           return undefined;
         }
-
-        if (value instanceof DetailedCellError) return value.value;
-
-        if (typeof value === 'number') {
-          // HyperFormula 日期返回序列号, 依据单元格数字格式还原为 Date
-          const cell = workbook.getWorksheet(sheetName)?.getCell(row, column);
-          if (cell && isDateFormat(cell.style?.numFmt)) {
-            return excelSerialToDate(value);
-          }
-        }
-
-        return value;
       },
       dispose: () => undefined,
     };
@@ -460,54 +431,26 @@ function getParsedFormulaValue(
   sheetName: string,
   row: number,
   column: number
-): any {
-  if (!calculator || !getFormula(cell)) return normalizeCellValue(cell);
-  const calculatedValue = calculator.getValue(sheetName, row, column);
-  if (calculatedValue !== undefined) return calculatedValue;
-
-  const cachedValue = normalizeCellValue(cell);
-  if (isUsableFormulaCache(cachedValue, cell.value)) {
-    return cachedValue;
+): ExcelJS.CellValue {
+  const formula = getFormula(cell);
+  const calculated = formula ? calculator?.getValue(sheetName, row, column) : undefined;
+  if (calculated !== undefined && !(calculated instanceof DetailedCellError)) {
+    return typeof calculated === 'number' && isDateFormat(cell.numFmt)
+      ? excelSerialToDate(calculated)
+      : calculated;
   }
 
-  return `=${getFormula(cell)}`;
-}
-
-function isUsableFormulaCache(value: any, originalValue: any): boolean {
-  return value !== originalValue
-    && value !== undefined
-    && value !== null
-    && (typeof value !== 'object' || value instanceof Date);
-}
-
-function getParsedFormulaText(
-  cell: ExcelJS.Cell,
-  calculator: FormulaCalculator | undefined,
-  sheetName: string,
-  row: number,
-  column: number
-): string {
-  if (!calculator || !getFormula(cell)) return formatCellText(cell);
-
-  const calculatedValue = calculator.getValue(sheetName, row, column);
-  if (calculatedValue !== undefined) {
-    return formatCellText({
-      ...cell,
-      value: calculatedValue,
-      type: getValueType(calculatedValue),
-    } as ExcelJS.Cell);
+  // A parse failure or an unknown function can come from an Excel-only formula.
+  // Keep genuine calculation errors (for example #DIV/0!) even when a cache exists.
+  if (!calculated || calculated.type === ErrorType.NAME || calculated.type === ErrorType.ERROR) {
+    const cached = cell.result;
+    if (cached != null && (!(cached instanceof Date) || Number.isFinite(cached.getTime()))) {
+      if (typeof cached === 'object' && 'error' in cached && typeof cached.error === 'string') return cached.error;
+      return restoreElapsedTime(cached, cell);
+    }
   }
 
-  const cachedValue = normalizeCellValue(cell);
-  if (isUsableFormulaCache(cachedValue, cell.value)) {
-    return formatCellText({
-      ...cell,
-      value: cachedValue,
-      type: getValueType(cachedValue),
-    } as ExcelJS.Cell);
-  }
-
-  return `=${getFormula(cell)}`;
+  return calculated?.value ?? (formula ? `=${formula}` : null);
 }
 
 function getCellType(cell: ExcelJS.Cell): CellType {
@@ -535,62 +478,30 @@ function getCellType(cell: ExcelJS.Cell): CellType {
 /**
  * 格式化单元格显示文本
  */
-function formatCellText(cell: ExcelJS.Cell): string {
-  const value = cell.value;
-
+function formatCellText(cell: ExcelJS.Cell, value: ExcelJS.CellValue, type: ExcelJS.ValueType): string {
   // 空值
   if (value === null || value === undefined) {
     return '';
   }
 
-  // 公式 - exceljs 可能返回公式对象或计算结果
-  if (cell.type === ExcelJS.ValueType.Formula) {
-    // 如果 value 是对象，尝试提取 result
-    if (typeof value === 'object' && value !== null) {
-      const formulaResult = value as { result?: any; error?: string; formula?: string };
-
-      // 检查 result 是否包含错误
-      if (formulaResult.result && typeof formulaResult.result === 'object') {
-        const resultObj = formulaResult.result as { error?: string };
-        if (resultObj.error) {
-          return resultObj.error; // 返回 #VALUE! 等错误
-        }
-      }
-
-      if (formulaResult.error) {
-        return formulaResult.error;
-      }
-      if (formulaResult.result !== undefined && formulaResult.result !== null) {
-        // 递归格式化结果
-        const resultCell = { ...cell, value: formulaResult.result, type: getValueType(formulaResult.result) } as ExcelJS.Cell;
-        return formatCellText(resultCell);
-      }
-    }
-    // 如果直接是字符串或数字
-    if (typeof value === 'string' || typeof value === 'number') {
-      return String(value);
-    }
-    return '';
-  }
-
   // 数字格式化
-  if (cell.type === ExcelJS.ValueType.Number && typeof value === 'number') {
+  if (type === ExcelJS.ValueType.Number && typeof value === 'number') {
     return formatNumberValue(value, cell);
   }
 
   // 日期格式化
-  if (cell.type === ExcelJS.ValueType.Date && value instanceof Date) {
+  if (type === ExcelJS.ValueType.Date && value instanceof Date) {
     return formatDateValue(value, cell);
   }
 
   // 富文本
-  if (cell.type === ExcelJS.ValueType.RichText) {
+  if (type === ExcelJS.ValueType.RichText) {
     const richText = value as any;
     return richText.text || richText.richText?.map((r: any) => r.text).join('') || '';
   }
 
   // 超链接
-  if (cell.type === ExcelJS.ValueType.Hyperlink) {
+  if (type === ExcelJS.ValueType.Hyperlink) {
     const hyperlink = value as ExcelJS.CellHyperlinkValue;
     return hyperlink.text || hyperlink.hyperlink || '';
   }
@@ -681,6 +592,9 @@ function formatNumberValue(value: number, cell: ExcelJS.Cell): string {
   if (!numFmt) {
     return smartFormatNumber(value);
   }
+
+  const elapsedTime = formatElapsedTime(value, numFmt);
+  if (elapsedTime !== undefined) return elapsedTime;
 
   const fmt = parseNumFmt(numFmt);
 
@@ -850,10 +764,15 @@ function parseSheet(
         continue;
       }
 
+      const isFormula = cell.type === ExcelJS.ValueType.Formula;
+      const value = isFormula
+        ? getParsedFormulaValue(cell, calculator, worksheet.name, rowNumber, colNumber)
+        : restoreElapsedTime(cell.value, cell);
+      const isElapsedNumber = cell.type === ExcelJS.ValueType.Date && typeof value === 'number';
       const parsedCell: ParsedCell = {
-        value: getParsedFormulaValue(cell, calculator, worksheet.name, rowNumber, colNumber),
-        text: getParsedFormulaText(cell, calculator, worksheet.name, rowNumber, colNumber),
-        type: getCellType(cell),
+        value,
+        text: formatCellText(cell, value, isFormula || isElapsedNumber ? getValueType(value) : cell.type),
+        type: isElapsedNumber ? 'number' : getCellType(cell),
         style: parseCellStyle(cell, themeColors),
       };
 
