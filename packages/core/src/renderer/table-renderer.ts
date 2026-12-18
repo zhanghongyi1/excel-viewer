@@ -379,6 +379,15 @@ export class TableRenderer {
             td.classList.add('excel-has-comment');
             td.title = cell.comment.text;
           }
+          if (cell.calculation) {
+            const { error, source, usesCachedValues } = cell.calculation;
+            const info: string[] = [];
+            if (source === 'cache') info.push('使用 Excel 保存的公式结果（未成功重算）');
+            else if (usesCachedValues) info.push('计算依赖 Excel 保存的公式结果');
+            else if (source === 'unavailable') info.push('公式计算不可用');
+            if (error) info.push(`${error.code}: ${error.message}`, `来源: ${error.address}`);
+            if (info.length) td.title = [td.title, ...info].filter(Boolean).join('\n');
+          }
         }
 
         const rowIdx = r;

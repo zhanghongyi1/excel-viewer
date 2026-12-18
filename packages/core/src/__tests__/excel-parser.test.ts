@@ -75,6 +75,51 @@ describe('cross-sheet formulas', () => {
     expect(sheets[0].rows[12][10].value).toBe('尖峰平谷修正!H4');
     expect(sheets[1].rows[0][0].value).toBeCloseTo(3192.383009);
   });
+
+  it('quotes complete unquoted sheet names containing punctuation', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const source = workbook.addWorksheet('总部、产业园分摊');
+    const report = workbook.addWorksheet('RE100电量统计');
+    source.getCell('N4').value = 10;
+    source.getCell('N9').value = 20;
+    source.getCell('N10').value = 30;
+    source.getCell('N19').value = { formula: 'N9+N10-N4' };
+    report.getCell('E4').value = { formula: '总部、产业园分摊!N19' };
+
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows[18][13].value).toBe(40);
+    expect(sheets[1].rows[3][4].value).toBe(40);
+  });
+
+  it('supports sheet names with spaces and apostrophes in quoted and unquoted references', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const source = workbook.addWorksheet("O'Brien Data");
+    const report = workbook.addWorksheet('Sheet 2');
+    source.getCell('A1').value = 7;
+    report.getCell('A1').value = { formula: "O'Brien Data!A1" };
+    report.getCell('A2').value = { formula: "'O''Brien Data'!A1" };
+    report.getCell('A3').value = { formula: '"O\'Brien Data!A1"' };
+
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[1].rows[0][0].value).toBe(7);
+    expect(sheets[1].rows[1][0].value).toBe(7);
+    expect(sheets[1].rows[2][0].value).toBe("O'Brien Data!A1");
+  });
+
+  it('preserves punctuation inside already quoted sheet names and resolves forward references case-insensitively', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const report = workbook.addWorksheet('Report');
+    const source = workbook.addWorksheet('Data!2026');
+    const hidden = workbook.addWorksheet('Hidden、Data');
+    hidden.state = 'hidden';
+    source.getCell('A1').value = 7;
+    hidden.getCell('A1').value = 11;
+    report.getCell('A1').value = { formula: "'Data!2026'!A1" };
+    report.getCell('A2').value = { formula: 'hidden、data!A1' };
+    report.getCell('A3').value = { formula: '"hidden、data!A1"' };
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows.slice(0, 3).map(row => row[0].value)).toEqual([7, 11, 'hidden、data!A1']);
+  });
 });
 
 describe('formula caches', () => {
@@ -106,6 +151,48 @@ describe('formula caches', () => {
 
     const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
     expect(sheets[0].rows[0].slice(1, 4).map(cell => cell.value)).toEqual([6, '#DIV/0!', '#REF!']);
+  });
+
+  it('recalculates dependents of unsupported formulas using cached inputs and marks their provenance', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Source');
+    const report = workbook.addWorksheet('Report');
+    sheet.getCell('A1').value = { formula: 'UNSUPPORTED_FUNCTION(1)', result: 42 };
+    sheet.getCell('A2').value = { formula: 'A1+1', result: 999 };
+    sheet.getCell('A3').value = { formula: 'A2*2' };
+    report.getCell('A1').value = { formula: 'SUM(Source!A1:A3)' };
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows[0][0]).toMatchObject({ value: 42, calculation: { source: 'cache', error: { code: '#NAME?' } } });
+    expect(sheets[0].rows[1][0]).toMatchObject({ value: 43, calculation: { source: 'calculated', usesCachedValues: true } });
+    expect(sheets[0].rows[2][0]).toMatchObject({ value: 86, calculation: { source: 'calculated', usesCachedValues: true } });
+    expect(sheets[1].rows[0][0]).toMatchObject({ value: 171, calculation: { source: 'calculated', usesCachedValues: true } });
+  });
+
+  it('keeps genuine calculation errors, their origin and raw Excel error cells', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const source = workbook.addWorksheet('Source');
+    const report = workbook.addWorksheet('Report');
+    source.getCell('A1').value = { formula: '1/0', result: 40 };
+    source.getCell('A2').value = { formula: '#REF!+1', result: 50 };
+    source.getCell('A3').value = { error: '#N/A' };
+    source.getCell('A4').value = { formula: 'DOES_NOT_EXIST+1', result: 60 };
+    report.getCell('A1').value = { formula: 'Source!A1+1', result: 70 };
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows[0][0]).toMatchObject({ value: '#DIV/0!', calculation: { error: { code: '#DIV/0!', address: 'Source!A1' } } });
+    expect(sheets[0].rows[1][0]).toMatchObject({ value: '#REF!', calculation: { error: { code: '#REF!' } } });
+    expect(sheets[0].rows[2][0]).toMatchObject({ value: '#N/A', text: '#N/A', calculation: { source: 'cell', error: { code: '#N/A' } } });
+    expect(sheets[0].rows[3][0]).toMatchObject({ value: '#NAME?', calculation: { source: 'calculated' } });
+    expect(sheets[1].rows[0][0]).toMatchObject({ value: '#DIV/0!', calculation: { error: { address: 'Source!A1' } } });
+  });
+
+  it('does not count merged cell children as duplicated numeric inputs', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const source = workbook.addWorksheet('Source');
+    source.getCell('A1').value = 5;
+    source.mergeCells('A1:B1');
+    source.getCell('C1').value = { formula: 'SUM(A1:B1)' };
+    const { sheets } = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
+    expect(sheets[0].rows[0][2].value).toBe(5);
   });
 });
 
@@ -158,9 +245,10 @@ describe('OOXML theme colors', () => {
     sheet.getCell('A1').value = 'accent';
     sheet.getCell('A1').font = { color: { theme: 4 } };
     sheet.getCell('A2').value = 'tint';
-    sheet.getCell('A2').font = { color: { theme: 4, tint: 0.5 } };
+    // ExcelJS supports these OOXML fields at runtime but omits them from Color.
+    sheet.getCell('A2').font = { color: { theme: 4, tint: 0.5 } as Partial<ExcelJS.Color> & { tint: number } };
     sheet.getCell('A3').value = 'indexed';
-    sheet.getCell('A3').font = { color: { indexed: 30 } };
+    sheet.getCell('A3').font = { color: { indexed: 30 } as Partial<ExcelJS.Color> & { indexed: number } };
 
     const parsed = await parseExcel(await workbook.xlsx.writeBuffer() as ArrayBuffer);
     expect(parsed.sheets[0].rows[0][0].style.font?.color).toBe('#4F81BD');

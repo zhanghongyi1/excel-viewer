@@ -127,6 +127,22 @@ export interface RichTextRun {
   font?: CellFontStyle;
 }
 
+/** Diagnostic information for formula calculation and Excel error cells. */
+export interface CellCalculation {
+  /** Original formula, without the leading "=" (when applicable). */
+  formula?: string;
+  /** A cache is an Excel-saved result, not a successful recalculation. */
+  source: 'calculated' | 'cache' | 'unavailable' | 'cell';
+  /** Recalculation depends on at least one Excel-saved formula result. */
+  usesCachedValues?: boolean;
+  error?: {
+    code: string;
+    message: string;
+    /** Originating cell, including its sheet name. */
+    address: string;
+  };
+}
+
 export interface ParsedCell {
   value: any;
   text: string;
@@ -135,6 +151,7 @@ export interface ParsedCell {
   merge?: MergeInfo;
   comment?: CellComment;
   richTextRuns?: RichTextRun[];
+  calculation?: CellCalculation;
 }
 
 // ===== 工作表类型 =====

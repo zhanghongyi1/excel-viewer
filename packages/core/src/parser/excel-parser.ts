@@ -11,7 +11,7 @@
 import ExcelJS from 'exceljs';
 import { colLetterToNumber } from '../utils/ooxml';
 import { HyperFormula, DetailedCellError, ErrorType } from 'hyperformula';
-import type { CellValue, RawCellContent } from 'hyperformula';
+import type { CellValue, RawCellContent, SimpleCellAddress, SimpleCellRange } from 'hyperformula';
 import { parseThemeFromZip } from '../chart/theme-parser';
 import type { ChartTheme } from '../chart/theme-parser';
 import { formatElapsedTime, isElapsedTimeFormat } from './elapsed-time';
@@ -19,6 +19,7 @@ import type {
   ParsedWorkbook,
   ParsedSheet,
   ParsedCell,
+  CellCalculation,
   CellType,
   CellStyle,
   MergeInfo,
@@ -257,6 +258,8 @@ function parseCellStyle(cell: ExcelJS.Cell, themeColors: string[]): CellStyle {
 
 type FormulaCalculator = {
   getValue: (sheetName: string, row: number, column: number) => CellValue | undefined;
+  getCacheReason: (sheetName: string, row: number, column: number) => DetailedCellError | undefined;
+  usesCachedValues: (sheetName: string, row: number, column: number) => boolean;
   dispose: () => void;
 };
 
@@ -309,23 +312,68 @@ function toTextContent(text: string): string {
   return text.length === 0 ? "''" : `'${text}`;
 }
 
-function normalizeSheetReferences(formula: string): string {
-  // HyperFormula 的无引号表名只支持有限的拉丁字符。跳过字符串、已引用的表名和方括号内的内容。
-  return formula.replace(
-    /"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|(?<![\]\p{L}\p{M}\p{N}_.])([\p{L}\p{M}\p{N}_.]+)!/gu,
-    (token, sheetName: string | undefined) =>
-      sheetName && !/^[A-Za-z\u00C0-\u02AF0-9_]+$/.test(sheetName) ? `'${sheetName}'!` : token,
-  );
+function normalizeSheetReferences(formula: string, sheetNames: string[]): string {
+  const names = [...new Set(sheetNames)].sort((a, b) => b.length - a.length);
+  let result = '';
+  for (let index = 0; index < formula.length;) {
+    // Preserve quoted sheet names, string literals and external/structured references.
+    const char = formula[index];
+    if (char === '#') {
+      const error = formula.slice(index).match(/^#(?:REF!|DIV\/0!|VALUE!|NAME\?|N\/A|NUM!|NULL!|SPILL!|CALC!)/i);
+      if (error) {
+        result += error[0];
+        index += error[0].length;
+        continue;
+      }
+    }
+    if (char === '"' || char === "'") {
+      const start = index++;
+      while (index < formula.length) {
+        if (formula[index++] !== char) continue;
+        if (formula[index] === char) { index++; continue; }
+        break;
+      }
+      result += formula.slice(start, index);
+      continue;
+    }
+    if (char === '[') {
+      const start = index++;
+      let depth = 1;
+      while (index < formula.length && depth) {
+        if (formula[index] === '[') depth++;
+        if (formula[index] === ']') depth--;
+        index++;
+      }
+      result += formula.slice(start, index);
+      continue;
+    }
+    const boundary = index === 0 ? '' : formula[index - 1];
+    const name = !/[\p{L}\p{M}\p{N}_.\]']/u.test(boundary)
+      ? names.find(n => n && formula[index + n.length] === '!'
+        && formula.slice(index, index + n.length).toLowerCase() === n.toLowerCase())
+      : undefined;
+    if (name) {
+      result += `'${name.replace(/'/g, "''")}'!`;
+      index += name.length + 1;
+    } else {
+      result += char;
+      index++;
+    }
+  }
+  return result;
 }
 
 /**
  * 将 exceljs 单元格值归一化为 HyperFormula 可接受的原始内容
  * (公式/字符串/数字/布尔/日期/错误, 对象类型需提取纯文本)
  */
-function toRawCellContent(cell: ExcelJS.Cell): RawCellContent {
+function toRawCellContent(cell: ExcelJS.Cell, sheetNames: string[]): RawCellContent {
+  // ExcelJS merge children expose the master's value, but they are empty cells
+  // for Excel formula references and must not be counted again by SUM.
+  if (cell.type === ExcelJS.ValueType.Merge) return null;
   if (cell.type === ExcelJS.ValueType.Formula) {
     const formula = getFormula(cell);
-    return formula ? `=${normalizeSheetReferences(formula)}` : null;
+    return formula ? `=${normalizeSheetReferences(formula, sheetNames)}` : null;
   }
 
   const value = restoreElapsedTime(cell.value, cell);
@@ -357,53 +405,104 @@ function toRawCellContent(cell: ExcelJS.Cell): RawCellContent {
   return typeof value === 'string' ? toTextContent(value) : (value as number | boolean);
 }
 
+function cacheToRawContent(cell: ExcelJS.Cell): RawCellContent | undefined {
+  const cached = restoreElapsedTime(cell.result, cell);
+  if (cached == null) return undefined;
+  if (cached instanceof Date) return Number.isFinite(cached.getTime()) ? cached : undefined;
+  if (typeof cached === 'string') return toTextContent(cached);
+  if (typeof cached === 'number') return Number.isFinite(cached) ? cached : undefined;
+  if (typeof cached === 'boolean') return cached;
+  if (typeof cached === 'object' && 'error' in cached) return cached.error;
+  return undefined;
+}
+
 function createFormulaCalculator(workbook: ExcelJS.Workbook): FormulaCalculator | undefined {
+  let engine: HyperFormula | undefined;
   try {
-    const hf = HyperFormula.buildEmpty({
+    const hf = engine = HyperFormula.buildEmpty({
       licenseKey: 'gpl-v3',
       maxRows: 1_048_576,
       maxColumns: 16_384,
     });
     const sheetIdMap = new Map<string, number>();
+    const sheetNames = workbook.worksheets.map(worksheet => worksheet.name);
+    const cachedErrors = new Map<string, DetailedCellError>();
+    const cacheKey = (sheet: number, row: number, col: number) => `${sheet}:${row}:${col}`;
 
+    // Register all sheets first so forward references and hidden sheets resolve.
     for (const worksheet of workbook.worksheets) {
-      let sheetId: number;
-      try {
-        hf.addSheet(worksheet.name);
-        const id = hf.getSheetId(worksheet.name);
-        if (id === undefined) {
-          console.warn(`[excel-preview] Skip sheet "${worksheet.name}" for formula engine: unknown id`);
-          continue;
-        }
-        sheetId = id;
-      } catch (error) {
-        console.warn(`[excel-preview] Skip sheet "${worksheet.name}" for formula engine:`, error);
-        continue;
-      }
-      sheetIdMap.set(worksheet.name, sheetId);
+      hf.addSheet(worksheet.name);
+      const id = hf.getSheetId(worksheet.name);
+      if (id === undefined) throw new Error(`Missing sheet ID: ${worksheet.name}`);
+      sheetIdMap.set(worksheet.name, id);
+    }
 
-      // 按行批量写入, 降低逐单元格调用开销
-      worksheet.eachRow((row, rowNumber) => {
-        const cells: RawCellContent[] = [];
-        let maxCol = -1;
-        row.eachCell((cell, colNumber) => {
-          const idx = colNumber - 1;
-          cells[idx] = toRawCellContent(cell);
-          if (idx > maxCol) maxCol = idx;
-        });
-        if (maxCol < 0) return;
+    const formulas: Array<{ cell: ExcelJS.Cell; address: SimpleCellAddress }> = [];
+    hf.batch(() => {
+      for (const worksheet of workbook.worksheets) {
+        const sheetId = sheetIdMap.get(worksheet.name)!;
+        // 按行批量写入, 降低逐单元格调用开销
+        worksheet.eachRow((row, rowNumber) => {
+          const cells: RawCellContent[] = [];
+          let maxCol = -1;
+          row.eachCell((cell, colNumber) => {
+            const idx = colNumber - 1;
+            cells[idx] = toRawCellContent(cell, sheetNames);
+            if (cell.type === ExcelJS.ValueType.Formula) {
+              formulas.push({ cell, address: { sheet: sheetId, row: rowNumber - 1, col: idx } });
+            }
+            if (idx > maxCol) maxCol = idx;
+          });
+          if (maxCol < 0) return;
 
-        cells.length = maxCol + 1;
-        for (let i = 0; i < cells.length; i++) {
-          if (cells[i] === undefined) cells[i] = null;
-        }
+          cells.length = maxCol + 1;
+          for (let i = 0; i < cells.length; i++) {
+            if (cells[i] === undefined) cells[i] = null;
+          }
 
-        try {
+          // A partially loaded engine would silently calculate incorrect totals.
           hf.setCellContents({ sheet: sheetId, row: rowNumber - 1, col: 0 }, [cells]);
-        } catch (error) {
-          console.warn(`[excel-preview] Skip row ${rowNumber} of "${worksheet.name}" for formula engine:`, error);
+        });
+      }
+    });
+
+    // Only substitute a saved result for the unsupported formula at its origin.
+    // Recalculate its dependents instead of trusting their possibly stale caches.
+    const substitutions: Array<{ address: SimpleCellAddress; raw: RawCellContent; error: DetailedCellError }> = [];
+    for (const { cell, address } of formulas) {
+      const error = hf.getCellValue(address);
+      if (!(error instanceof DetailedCellError)) continue;
+      const origin = error.address && hf.simpleCellAddressFromString(error.address, address.sheet);
+      const ownNameError = error.type === ErrorType.NAME && origin
+        && origin.sheet === address.sheet && origin.row === address.row && origin.col === address.col
+        && /^Function name /i.test(error.message);
+      const ownParseError = error.type === ErrorType.ERROR && !error.address
+        && hf.getCellPrecedents(address).length === 0;
+      if (!ownNameError && !ownParseError) continue;
+      const raw = cacheToRawContent(cell);
+      if (raw !== undefined) substitutions.push({ address, raw, error });
+    }
+    if (substitutions.length) {
+      hf.batch(() => {
+        for (const { address, raw, error } of substitutions) {
+          hf.setCellContents(address, raw);
+          cachedErrors.set(cacheKey(address.sheet, address.row, address.col), error);
         }
       });
+    }
+    // Track downstream results computed using saved rather than live inputs.
+    const cacheDependents = new Set<string>();
+    const visited = new Set<string>();
+    const pending: Array<SimpleCellAddress | SimpleCellRange> = substitutions.map(s => s.address);
+    for (let i = 0; i < pending.length; i++) {
+      const node = pending[i];
+      const key = 'start' in node
+        ? JSON.stringify(node)
+        : cacheKey(node.sheet, node.row, node.col);
+      if (visited.has(key)) continue;
+      visited.add(key);
+      if (!('start' in node)) cacheDependents.add(key);
+      for (const dependent of hf.getCellDependents(node)) pending.push(dependent);
     }
 
     return {
@@ -417,12 +516,35 @@ function createFormulaCalculator(workbook: ExcelJS.Workbook): FormulaCalculator 
           return undefined;
         }
       },
-      dispose: () => undefined,
+      getCacheReason: (sheetName, row, column) => {
+        const id = sheetIdMap.get(sheetName);
+        return id === undefined ? undefined : cachedErrors.get(cacheKey(id, row - 1, column - 1));
+      },
+      usesCachedValues: (sheetName, row, column) => {
+        const id = sheetIdMap.get(sheetName);
+        return id !== undefined && cacheDependents.has(cacheKey(id, row - 1, column - 1));
+      },
+      dispose: () => hf.destroy(),
     };
   } catch (error) {
+    engine?.destroy();
     console.warn('[excel-preview] Formula calculation unavailable, using cached results:', error);
     return undefined;
   }
+}
+
+function cellErrorInfo(code: string, address: string, message?: string): NonNullable<CellCalculation['error']> {
+  const explanations: Record<string, string> = {
+    '#VALUE!': 'Invalid operand or argument type.',
+    '#REF!': 'Invalid cell or range reference.',
+    '#DIV/0!': 'Division by zero or an empty denominator.',
+    '#NAME?': 'Unknown function or named expression.',
+    '#N/A': 'A required value is unavailable.',
+    '#NUM!': 'Invalid numeric result.',
+    '#CYCLE!': 'Circular formula dependency.',
+    '#ERROR!': 'Formula could not be parsed or evaluated.',
+  };
+  return { code, address, message: message || explanations[code] || 'Excel cell error.' };
 }
 
 function getParsedFormulaValue(
@@ -431,26 +553,45 @@ function getParsedFormulaValue(
   sheetName: string,
   row: number,
   column: number
-): ExcelJS.CellValue {
+): { value: ExcelJS.CellValue; calculation: CellCalculation } {
   const formula = getFormula(cell);
+  const address = `'${sheetName.replace(/'/g, "''")}'!${cell.address}`;
+  const cacheReason = calculator?.getCacheReason(sheetName, row, column);
+  const cached = cell.result;
+  if (cacheReason) {
+    return {
+      value: typeof cached === 'object' && cached !== null && 'error' in cached && typeof cached.error === 'string'
+        ? cached.error : restoreElapsedTime(cached, cell),
+      calculation: { formula, source: 'cache', error: cellErrorInfo(cacheReason.value, cacheReason.address || address, cacheReason.message) },
+    };
+  }
   const calculated = formula ? calculator?.getValue(sheetName, row, column) : undefined;
   if (calculated !== undefined && !(calculated instanceof DetailedCellError)) {
-    return typeof calculated === 'number' && isDateFormat(cell.numFmt)
+    const value = typeof calculated === 'number' && isDateFormat(cell.numFmt)
       ? excelSerialToDate(calculated)
       : calculated;
+    return { value, calculation: { formula, source: 'calculated',
+      usesCachedValues: calculator?.usesCachedValues(sheetName, row, column) || undefined } };
   }
 
-  // A parse failure or an unknown function can come from an Excel-only formula.
-  // Keep genuine calculation errors (for example #DIV/0!) even when a cache exists.
-  if (!calculated || calculated.type === ErrorType.NAME || calculated.type === ErrorType.ERROR) {
-    const cached = cell.result;
+  // Fallback only when calculation is unavailable. Never replace a real
+  // Excel calculation error with an apparently successful but stale number.
+  if (!calculated) {
     if (cached != null && (!(cached instanceof Date) || Number.isFinite(cached.getTime()))) {
-      if (typeof cached === 'object' && 'error' in cached && typeof cached.error === 'string') return cached.error;
-      return restoreElapsedTime(cached, cell);
+      if (typeof cached === 'object' && 'error' in cached && typeof cached.error === 'string') {
+        return { value: cached.error, calculation: { formula, source: 'cache', error: cellErrorInfo(cached.error, address) } };
+      }
+      return { value: restoreElapsedTime(cached, cell), calculation: { formula, source: 'cache' } };
     }
   }
 
-  return calculated?.value ?? (formula ? `=${formula}` : null);
+  if (calculated instanceof DetailedCellError) {
+    return { value: calculated.value, calculation: {
+      formula, source: 'calculated', error: cellErrorInfo(calculated.value, calculated.address || address, calculated.message),
+      usesCachedValues: calculator?.usesCachedValues(sheetName, row, column) || undefined,
+    } };
+  }
+  return { value: formula ? `=${formula}` : null, calculation: { formula, source: 'unavailable' } };
 }
 
 function getCellType(cell: ExcelJS.Cell): CellType {
@@ -765,15 +906,23 @@ function parseSheet(
       }
 
       const isFormula = cell.type === ExcelJS.ValueType.Formula;
-      const value = isFormula
+      const formulaResult = isFormula
         ? getParsedFormulaValue(cell, calculator, worksheet.name, rowNumber, colNumber)
-        : restoreElapsedTime(cell.value, cell);
+        : undefined;
+      const rawValue = restoreElapsedTime(cell.value, cell);
+      const rawError = cell.type === ExcelJS.ValueType.Error && rawValue && typeof rawValue === 'object' && 'error' in rawValue
+        ? rawValue.error : undefined;
+      const value = formulaResult ? formulaResult.value : rawError ?? rawValue;
       const isElapsedNumber = cell.type === ExcelJS.ValueType.Date && typeof value === 'number';
       const parsedCell: ParsedCell = {
         value,
         text: formatCellText(cell, value, isFormula || isElapsedNumber ? getValueType(value) : cell.type),
         type: isElapsedNumber ? 'number' : getCellType(cell),
         style: parseCellStyle(cell, themeColors),
+      };
+      if (formulaResult) parsedCell.calculation = formulaResult.calculation;
+      else if (rawError) parsedCell.calculation = {
+        source: 'cell', error: cellErrorInfo(rawError, `'${worksheet.name.replace(/'/g, "''")}'!${cell.address}`),
       };
 
       // 提取富文本片段

@@ -14,6 +14,7 @@ export type {
   CellStyle,
   MergeInfo,
   ParsedCell,
+  CellCalculation,
   ParsedSheet,
   ChartType,
   ChartAnchor,
